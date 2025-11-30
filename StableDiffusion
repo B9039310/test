@@ -1,0 +1,432 @@
+import math
+import os
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms
+from torchvision.utils import make_grid, save_image
+
+
+# ============================================================
+# 1. ユーティリティ（デバイス・ディレクトリなど）
+# ============================================================
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Using device:", device)
+
+os.makedirs("samples", exist_ok=True)
+
+
+# ============================================================
+# 2. Sinusoidal Time Embedding
+#    t (整数) -> ベクトル（連続表現）
+# ============================================================
+
+def sinusoidal_embedding(timesteps: torch.Tensor, dim: int) -> torch.Tensor:
+    """
+    Transformer 風の sinusoidal positional encoding を時間ステップに適用。
+    timesteps: (B,) の LongTensor
+    dim: 埋め込み次元
+    return: (B, dim) の float Tensor
+    """
+    half_dim = dim // 2
+    emb_factor = math.log(10000) / (half_dim - 1)
+    emb = torch.exp(torch.arange(half_dim, device=timesteps.device) * -emb_factor)
+    emb = timesteps.float().unsqueeze(1) * emb.unsqueeze(0)  # (B, half_dim)
+    emb = torch.cat([emb.sin(), emb.cos()], dim=1)           # (B, dim or dim-1)
+    if dim % 2 == 1:
+        emb = F.pad(emb, (0, 1))
+    return emb
+
+
+# ============================================================
+# 3. Residual Block（時間埋め込み付き）
+# ============================================================
+
+class ResidualBlock(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, time_emb_dim: int):
+        super().__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+
+        self.norm1 = nn.GroupNorm(num_groups=8, num_channels=in_channels)
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
+
+        self.norm2 = nn.GroupNorm(num_groups=8, num_channels=out_channels)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)
+
+        # 時間埋め込み -> チャネル方向に射影
+        self.time_mlp = nn.Linear(time_emb_dim, out_channels)
+
+        if in_channels != out_channels:
+            self.shortcut = nn.Conv2d(in_channels, out_channels, kernel_size=1)
+        else:
+            self.shortcut = nn.Identity()
+
+    def forward(self, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
+        """
+        x: (B, C, H, W)
+        t_emb: (B, time_emb_dim)
+        """
+        h = self.norm1(x)
+        h = F.silu(h)
+        h = self.conv1(h)
+
+        # 時間埋め込みを (B, C, 1, 1) にして加算
+        t = self.time_mlp(t_emb)           # (B, out_channels)
+        t = t.view(t.size(0), -1, 1, 1)    # (B, out_channels, 1, 1)
+        h = h + t
+
+        h = self.norm2(h)
+        h = F.silu(h)
+        h = self.conv2(h)
+
+        return h + self.shortcut(x)
+
+
+# ============================================================
+# 4. Self-Attention Block（2D Feature 用）
+# ============================================================
+
+class SelfAttentionBlock(nn.Module):
+    def __init__(self, channels: int):
+        """
+        DDPM 論文系でよくある、チャネル固定の Self-Attention。
+        """
+        super().__init__()
+        self.channels = channels
+        self.norm = nn.GroupNorm(num_groups=8, num_channels=channels)
+        self.q = nn.Conv2d(channels, channels, kernel_size=1)
+        self.k = nn.Conv2d(channels, channels, kernel_size=1)
+        self.v = nn.Conv2d(channels, channels, kernel_size=1)
+        self.proj_out = nn.Conv2d(channels, channels, kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        x: (B, C, H, W)
+        """
+        B, C, H, W = x.shape
+        h = self.norm(x)
+
+        q = self.q(h).view(B, C, H * W)  # (B, C, N)
+        k = self.k(h).view(B, C, H * W)  # (B, C, N)
+        v = self.v(h).view(B, C, H * W)  # (B, C, N)
+        N = H * W
+
+        # Attention map: (B, N, N)
+        attn = torch.bmm(q.permute(0, 2, 1), k) * (C ** -0.5)  # (B, N, C) @ (B, C, N)
+        attn = F.softmax(attn, dim=-1)
+
+        # Value に適用: (B, C, N) @ (B, N, N) -> (B, C, N)
+        out = torch.bmm(v, attn.permute(0, 2, 1))  # (B, C, N)
+        out = out.view(B, C, H, W)
+        out = self.proj_out(out)
+
+        return x + out
+
+
+# ============================================================
+# 5. UNet（CIFAR-10 用：3ch, 32x32 + Self-Attention）
+# ============================================================
+
+class UNetCIFAR(nn.Module):
+    def __init__(self, img_channels: int = 3, base_channels: int = 64, time_emb_dim: int = 128):
+        """
+        CIFAR-10 (3x32x32) 用ミニ UNet with Self-Attention。
+        """
+        super().__init__()
+        self.time_emb_dim = time_emb_dim
+
+        # 時間埋め込み MLP
+        self.time_mlp = nn.Sequential(
+            nn.Linear(time_emb_dim, time_emb_dim * 4),
+            nn.SiLU(),
+            nn.Linear(time_emb_dim * 4, time_emb_dim),
+        )
+
+        # 入力 conv
+        self.conv_in = nn.Conv2d(img_channels, base_channels, kernel_size=3, padding=1)
+
+        # ---- Down ----
+        # 32x32 -> 32x32
+        self.down1 = ResidualBlock(base_channels, base_channels, time_emb_dim)
+        self.attn1 = SelfAttentionBlock(base_channels)
+        # 32x32 -> 16x16
+        self.downsample1 = nn.Conv2d(base_channels, base_channels, kernel_size=4, stride=2, padding=1)
+
+        # 16x16 -> 16x16
+        self.down2 = ResidualBlock(base_channels, base_channels * 2, time_emb_dim)
+        self.attn2 = SelfAttentionBlock(base_channels * 2)
+        # 16x16 -> 8x8
+        self.downsample2 = nn.Conv2d(base_channels * 2, base_channels * 2, kernel_size=4, stride=2, padding=1)
+
+        # ---- Bottleneck (8x8) ----
+        self.mid_block = ResidualBlock(base_channels * 2, base_channels * 2, time_emb_dim)
+        self.mid_attn = SelfAttentionBlock(base_channels * 2)
+
+        # ---- Up ----
+        # 8x8 -> 16x16
+        self.up1 = nn.ConvTranspose2d(base_channels * 2, base_channels * 2, kernel_size=4, stride=2, padding=1)
+        # concat with h2: (B, 128+128, 16,16) = 256ch -> 64ch
+        self.up_res1 = ResidualBlock(base_channels * 4, base_channels, time_emb_dim)
+        self.up_attn1 = SelfAttentionBlock(base_channels)
+
+        # 16x16 -> 32x32
+        self.up2 = nn.ConvTranspose2d(base_channels, base_channels, kernel_size=4, stride=2, padding=1)
+        # concat with h1: (B, 64+64, 32,32) = 128ch -> 64ch
+        self.up_res2 = ResidualBlock(base_channels * 2, base_channels, time_emb_dim)
+        self.up_attn2 = SelfAttentionBlock(base_channels)
+
+        # 出力 conv
+        self.conv_out = nn.Conv2d(base_channels, img_channels, kernel_size=3, padding=1)
+
+    def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        """
+        x: (B, 3, 32, 32)
+        t: (B,) の時間ステップ
+        """
+        # 時間埋め込み
+        t_emb = sinusoidal_embedding(t, self.time_emb_dim)  # (B, time_emb_dim)
+        t_emb = self.time_mlp(t_emb)                        # (B, time_emb_dim)
+
+        # ---- Encoder ----
+        x = self.conv_in(x)          # (B, 64, 32, 32)
+
+        h1 = self.down1(x, t_emb)    # (B, 64, 32, 32)
+        h1 = self.attn1(h1)
+
+        x = self.downsample1(h1)     # (B, 64, 16, 16)
+
+        h2 = self.down2(x, t_emb)    # (B, 128, 16, 16)
+        h2 = self.attn2(h2)
+
+        x = self.downsample2(h2)     # (B, 128, 8, 8)
+
+        # ---- Bottleneck ----
+        x = self.mid_block(x, t_emb) # (B, 128, 8, 8)
+        x = self.mid_attn(x)
+
+        # ---- Decoder ----
+        x = self.up1(x)              # (B, 128, 16, 16)
+        x = torch.cat([x, h2], dim=1)   # (B, 256, 16, 16)
+        x = self.up_res1(x, t_emb)      # (B, 64, 16, 16)
+        x = self.up_attn1(x)
+
+        x = self.up2(x)              # (B, 64, 32, 32)
+        x = torch.cat([x, h1], dim=1)   # (B, 128, 32, 32)
+        x = self.up_res2(x, t_emb)      # (B, 64, 32, 32)
+        x = self.up_attn2(x)
+
+        x = self.conv_out(x)         # (B, 3, 32, 32)
+        return x
+
+
+# ============================================================
+# 6. Diffusion クラス（βスケジュールとサンプル手続き）
+# ============================================================
+
+def extract(a: torch.Tensor, t: torch.Tensor, x_shape):
+    """
+    a: (T,) の係数テーブル
+    t: (B,) のインデックス
+    x_shape: 目的の shape（broadcast 用）
+    return: (B, 1, 1, 1) に broadcast された係数テンソル
+    """
+    out = a.gather(-1, t)  # (B,)
+    out = out.view(-1, 1, 1, 1)
+    return out.expand(x_shape)
+
+
+class Diffusion:
+    def __init__(
+        self,
+        timesteps: int = 300,
+        beta_start: float = 1e-4,
+        beta_end: float = 0.02,
+        device: torch.device = device,
+    ):
+        self.timesteps = timesteps
+        self.device = device
+
+        betas = torch.linspace(beta_start, beta_end, timesteps, device=device)
+        self.betas = betas
+        self.alphas = 1.0 - betas
+        self.alphas_cumprod = torch.cumprod(self.alphas, dim=0)
+        self.alphas_cumprod_prev = torch.cat(
+            [torch.tensor([1.0], device=device), self.alphas_cumprod[:-1]], dim=0
+        )
+
+        self.sqrt_alphas_cumprod = torch.sqrt(self.alphas_cumprod)
+        self.sqrt_one_minus_alphas_cumprod = torch.sqrt(1.0 - self.alphas_cumprod)
+        self.sqrt_recip_alphas = torch.sqrt(1.0 / self.alphas)
+
+        self.posterior_variance = (
+            betas
+            * (1.0 - self.alphas_cumprod_prev)
+            / (1.0 - self.alphas_cumprod)
+        )
+
+    def q_sample(self, x_start: torch.Tensor, t: torch.Tensor, noise: torch.Tensor = None) -> torch.Tensor:
+        """
+        前向き過程: q(x_t | x_0) = sqrt(ᾱ_t) x_0 + sqrt(1 - ᾱ_t) ε
+        x_start: x_0
+        t: (B,) 現在のステップ
+        noise: ε（指定しなければ標準正規をサンプル）
+        """
+        if noise is None:
+            noise = torch.randn_like(x_start)
+
+        sqrt_alphas_cumprod_t = extract(
+            self.sqrt_alphas_cumprod, t, x_start.shape
+        )
+        sqrt_one_minus_alphas_cumprod_t = extract(
+            self.sqrt_one_minus_alphas_cumprod, t, x_start.shape
+        )
+
+        return sqrt_alphas_cumprod_t * x_start + sqrt_one_minus_alphas_cumprod_t * noise
+
+    @torch.no_grad()
+    def p_sample(self, model: nn.Module, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        """
+        1ステップ分の逆拡散: p(x_{t-1} | x_t)
+        """
+        eps_theta = model(x, t)
+
+        betas_t = extract(self.betas, t, x.shape)
+        sqrt_one_minus_alphas_cumprod_t = extract(
+            self.sqrt_one_minus_alphas_cumprod, t, x.shape
+        )
+        sqrt_recip_alphas_t = extract(
+            self.sqrt_recip_alphas, t, x.shape
+        )
+
+        # μ_θ(x_t, t) = 1 / sqrt(α_t) * (x_t - β_t / sqrt(1-ᾱ_t) * ε_θ)
+        model_mean = sqrt_recip_alphas_t * (
+            x - betas_t / sqrt_one_minus_alphas_cumprod_t * eps_theta
+        )
+
+        posterior_variance_t = extract(self.posterior_variance, t, x.shape)
+
+        noise = torch.randn_like(x)
+        nonzero_mask = (t != 0).float().view(-1, 1, 1, 1)
+
+        return model_mean + nonzero_mask * torch.sqrt(posterior_variance_t) * noise
+
+    @torch.no_grad()
+    def p_sample_loop(self, model: nn.Module, shape):
+        """
+        T から 0 まで逆拡散を全ステップ回してサンプリング。
+        shape: (B, C, H, W)
+        """
+        b = shape[0]
+        img = torch.randn(shape, device=self.device)
+        for i in reversed(range(self.timesteps)):
+            t = torch.full((b,), i, device=self.device, dtype=torch.long)
+            img = self.p_sample(model, img, t)
+        return img
+
+
+# ============================================================
+# 7. データセット準備（CIFAR-10）
+# ============================================================
+
+def get_dataloader(batch_size: int = 128):
+    transform = transforms.Compose([
+        transforms.ToTensor(),                  # [0,1]
+        transforms.Lambda(lambda x: x * 2 - 1)  # [-1,1] にスケーリング
+    ])
+    dataset = datasets.CIFAR10(
+        root="./data",
+        train=True,
+        download=True,
+        transform=transform,
+    )
+    dataloader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0,
+        pin_memory=True,
+    )
+    return dataloader
+
+
+# ============================================================
+# 8. 学習ループ
+# ============================================================
+
+def train(
+    epochs: int = 10,
+    batch_size: int = 128,
+    timesteps: int = 300,
+    lr: float = 1e-4,
+):
+    dataloader = get_dataloader(batch_size=batch_size)
+
+    model = UNetCIFAR(img_channels=3, base_channels=64, time_emb_dim=128).to(device)
+    diffusion = Diffusion(timesteps=timesteps, device=device)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+
+    global_step = 0
+
+    for epoch in range(epochs):
+        model.train()
+        for step, (x, _) in enumerate(dataloader):
+            x = x.to(device)  # (B,3,32,32), [-1,1]
+
+            bsz = x.size(0)
+            t = torch.randint(0, timesteps, (bsz,), device=device).long()
+
+            noise = torch.randn_like(x)
+            x_t = diffusion.q_sample(x, t, noise=noise)
+
+            noise_pred = model(x_t, t)
+
+            loss = F.mse_loss(noise_pred, noise)
+
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+            global_step += 1
+
+            if step % 100 == 0:
+                print(
+                    f"Epoch [{epoch+1}/{epochs}] "
+                    f"Step [{step}/{len(dataloader)}] "
+                    f"Loss: {loss.item():.4f}"
+                )
+
+        # 各 epoch ごとにサンプル生成
+        with torch.no_grad():
+            model.eval()
+            sample_batch_size = 16
+            samples = diffusion.p_sample_loop(
+                model, shape=(sample_batch_size, 3, 32, 32)
+            )
+            samples = samples.clamp(-1, 1)
+            samples = (samples + 1) / 2.0  # [0,1]
+
+            grid = make_grid(samples, nrow=4)
+            save_path = f"samples/cifar_epoch_{epoch+1:03d}.png"
+            save_image(grid, save_path)
+            print(f"Saved sample images to {save_path}")
+
+    torch.save(model.state_dict(), "mini_ddpm_cifar10.pth")
+    print("Training finished and model saved to mini_ddpm_cifar10.pth")
+
+
+# ============================================================
+# 9. エントリポイント
+# ============================================================
+
+if __name__ == "__main__":
+    train(
+        epochs=10,        # CIFAR-10 だとそれなりに epoch 回した方が良い
+        batch_size=128,
+        timesteps=300,    # 増やすとサンプル精度は上がるが遅くなる
+        lr=1e-4,
+    )
